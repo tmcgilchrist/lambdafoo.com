@@ -8,7 +8,7 @@ Tim McGilchrist's blog, generated with [YOCaml 3](https://github.com/xhtmlboi/yo
 YOCaml needs OCaml >= 5.1.1.
 
 ``` shell
-opam switch create . 5.4.1        # or reuse an existing 5.x switch
+opam switch create . 5.5.2        # or reuse an existing 5.x switch
 opam install . --deps-only -y
 dune build
 ```
