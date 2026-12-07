@@ -8,6 +8,9 @@ footer: true
 
 I like giving talks to User groups and Conferences, along with helping to organise our local Functional Programming User Group. At the moment I'm interested in FP Programming in the large and building maintainable / reliable systems in FP.
 
+* **Source level debugging in OCaml**
+  SAPLING 2026, Canberra, 4 Dec 2026
+  [[schedule]](https://comp.anu.edu.au/sapling/2026/index.html)
 * **Towards a Benchmarking Service for OCaml**
   OCaml Workshop 2026, 24 Aug 2026
   [[schedule]](https://ocaml.org/ocaml-workshop-2026/schedule) [[abstract]](/talks/ocaml-workshop-2026-benchmarking/abstract.pdf) [[slides]](/talks/ocaml-workshop-2026-benchmarking/slides.pdf) [[video]]()
