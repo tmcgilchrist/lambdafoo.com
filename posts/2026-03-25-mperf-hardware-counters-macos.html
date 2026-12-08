@@ -111,26 +111,28 @@
 
       <div class="container content"><div class="post">
   <h1 class="post-title">Quick Hardware Performance Counters on macOS ARM64</h1>
-  <span class="post-date">March 25, 2026</span><p>If you've ever profiled OCaml programs on Linux, you've probably reached for <code>perf stat</code>. It's the go-to tool for grabbing hardware performance counters—cycles, instructions, cache misses—without any instrumentation overhead. On macOS, the equivalent story has been <strong>open Instruments</strong>, which is fine for GUI-driven investigation but terrible for automated benchmarking pipelines.</p>
+  <span class="post-date">March 25, 2026</span><p><em>Updated 30 November 2026: the examples now match mperf 0.1. The binary is <code>mperf</code>, the sampling period is <code>-P</code> (<code>-p</code> attaches to a running process, as in perf), the output matches <code>perf stat</code>, and Intel Macs are supported too. The accuracy discussion is also corrected: PET reads per-thread counters that run continuously, so mperf's counts are exact apart from up to one sampling period at each end of each thread. Originally published 25 March 2026.</em></p>
+<p>If you've ever profiled OCaml programs on Linux, you've probably reached for <code>perf stat</code>. It's the go-to tool for grabbing hardware performance counters—cycles, instructions, cache misses—without any instrumentation overhead. On macOS, the equivalent story has been <strong>open Instruments</strong>, which is fine for GUI-driven investigation but terrible for automated benchmarking pipelines.</p>
 <p>I wanted something I could stick in a shell script, get output as JSON, and run in the terminal. So I put together <a href="https://github.com/tmcgilchrist/mperf">mperf</a>, a <code>perf stat</code>-like CLI for Apple Silicon. Here is what it looks like:</p>
-<pre><code>$ sudo ./mperf-stat -e cycles -e instructions -e l1d-tlb-misses -- ./my_benchmark
+<pre><code>$ sudo ./mperf -e cycles -e instructions -e l1d-tlb-misses -- ./my_benchmark
 
- Performance counter stats:
+ Performance counter stats for './my_benchmark':
 
          1,234,567,890  cycles
-         2,345,678,901  instructions                # 1.90 IPC
+         2,345,678,901  instructions              #    1.90  insn per cycle
             12,345,678  l1d-tlb-misses
 
-       0.543210 seconds wall time
-       0.520000 seconds user
-       0.020000 seconds sys
+       0.543210000 seconds time elapsed
+
+       0.520000000 seconds user
+       0.020000000 seconds sys
 </code></pre>
 <h2 id="why-not-just-use-instruments"><a class="anchor" aria-hidden="true" href="#why-not-just-use-instruments"></a>Why Not Just Use Instruments?</h2>
 <p>Instruments is powerful, but it's an interactive GUI tool. You can invoke it from the command line using <code>xctrace</code> but the results need the same GUI tool to view them. Sometimes you just need a simple cli tool that prints out the most interesting stats, in my case I want it invoked from a Makefile or a CI runner.</p>
 <p>There's also no good reason this should require full Xcode and Instruments. The hardware counters are right there in the CPU; the kernel exposes them through private frameworks. The only real requirement is root access, no need for disabling SIP or code signing or other special entitlements.</p>
 <h2 id="using-apples-private-frameworks"><a class="anchor" aria-hidden="true" href="#using-apples-private-frameworks"></a>Using Apple's Private Frameworks</h2>
 <p>Apple Silicon exposes hardware performance counters through two private frameworks: <code>kperf.framework</code> and <code>kperfdata.framework</code>, living under <code>/System/Library/PrivateFrameworks/</code>. These are the same frameworks that Instruments uses internally. They're undocumented, but <a href="https://gist.github.com/ibireme/173517c208c7dc333ba962c1f0d67d12">ibireme's kpc_demo</a> showed that you can load them at runtime with <code>dlsym</code> and drive them from userspace.</p>
-<p>The CPU-specific event databases live in <code>/usr/share/kpep/</code> as plist files—<code>a14.plist</code> for M1, <code>a15.plist</code> for M2, <code>as4.plist</code> for M4, and so on. mperf provides portable aliases (<code>cycles</code>, <code>instructions</code>, <code>branch-misses</code>, <code>l1d-cache-misses</code>, etc.) that resolve to the right event names for whatever chip you're running on. You can also pass raw event names if you want something specific.</p>
+<p>The CPU-specific event databases live in <code>/usr/share/kpep/</code> as plist files—<code>a14.plist</code> for M1, <code>a15.plist</code> for M2, <code>as4.plist</code> for M4, and so on. mperf provides portable aliases (<code>cycles</code>, <code>instructions</code>, <code>branch-misses</code>, <code>l1d-load-misses</code>, etc.) that resolve to the right event names for whatever chip you're running on. You can also pass raw event names if you want something specific.</p>
 <p>Apple Silicon gives you 2 fixed counters (cycles and instructions) plus 8 configurable counters, for a maximum of 10 simultaneous events. Unlike Linux perf, mperf doesn't do multiplexing — if you ask for more than 10 events, it's an error rather than a silently degraded estimate. More on that distinction below.</p>
 <h2 id="the-multi-threading-problem"><a class="anchor" aria-hidden="true" href="#the-multi-threading-problem"></a>The Multi-Threading Problem</h2>
 <p>A simple approach would be to fork a child, start counting, wait for it to exit, read counters. That works for single-threaded programs, but OCaml 5.x programs with multiple domains spawn multiple pthreads—each domain gets a domain thread plus a backup thread for systhreads. A 4-domain program has at least 8 pthreads, and naive per-thread measurement would miss most of the work.</p>
@@ -153,21 +155,21 @@ Thread 3:           [sample_0] -------- [sample_1] -------- [sample_N]
 
 Result = Σ (thread_last - thread_first) for all threads
 </code></pre>
-<p>This is fundamentally a sampling-based approximation rather than continuous counting. But for benchmarks that run longer than a few milliseconds, the results are accurate enough to be useful. The comparison with Linux <code>perf stat</code> is more nuanced than &quot;exact vs approximate&quot; though.</p>
+<p>Despite the name, PET doesn't estimate counts from samples. With thread counting enabled, the kernel keeps a running count for each thread, saving and restoring it on every context switch, so a thread's counters never stop while it runs. PET only reads those running counts. Each thread's last reading minus its first is exact for everything in between. What's missed is the work before a thread's first reading and after its last, up to one period at each end, and a thread that lives less than one period may never be read at all. For benchmarks that run longer than a few milliseconds, that loss is small. The comparison with Linux <code>perf stat</code> is more nuanced than &quot;exact vs approximate&quot; though.</p>
 <h2 id="sampling-period-trade-offs"><a class="anchor" aria-hidden="true" href="#sampling-period-trade-offs"></a>Sampling Period Trade-offs</h2>
-<p>The <code>-p</code> flag controls the sampling period. The default 1ms works well for most OCaml programs since domains typically live for the program's duration. For short-lived benchmarks you can go faster at the cost of more overhead by setting smaller values for <code>-p</code>.</p>
+<p>The <code>-P</code> flag controls the sampling period. The default 1ms works well for most OCaml programs since domains typically live for the program's duration. For short-lived benchmarks you can go faster at the cost of more overhead by setting smaller values for <code>-P</code>.</p>
 <pre><code><span class='bash-punctuation-definition-comment'>#</span><span class='bash-comment-line-number-sign'> Default 1ms - good balance for most programs</span><span class='bash-comment-line-number-sign'>
-</span><span class='bash-source'>sudo ./mperf-stat -e cycles -e instructions -- ./benchmark
+</span><span class='bash-source'>sudo ./mperf -e cycles -e instructions -- ./benchmark
 </span><span class='bash-source'>
 </span><span class='bash-punctuation-definition-comment'>#</span><span class='bash-comment-line-number-sign'> 0.5ms - catches short-lived threads, higher overhead</span><span class='bash-comment-line-number-sign'>
-</span><span class='bash-source'>sudo ./mperf-stat -p 0.5 -e cycles -e instructions -- ./short_benchmark
+</span><span class='bash-source'>sudo ./mperf -P 0.5 -e cycles -e instructions -- ./short_benchmark
 </span><span class='bash-source'>
 </span><span class='bash-punctuation-definition-comment'>#</span><span class='bash-comment-line-number-sign'> 5ms - less overhead for long-running workloads</span><span class='bash-comment-line-number-sign'>
-</span><span class='bash-source'>sudo ./mperf-stat -p 5 -e cycles -e instructions -- ./long_benchmark
+</span><span class='bash-source'>sudo ./mperf -P 5 -e cycles -e instructions -- ./long_benchmark
 </span></code></pre>
 <h2 id="ocaml-bindings"><a class="anchor" aria-hidden="true" href="#ocaml-bindings"></a>OCaml Bindings</h2>
 <p>Since the goal is integration with OCaml benchmarking services, mperf includes an OCaml library that wraps the CLI tool and parses its JSON output:</p>
-<pre><code><span class='ocaml-keyword-other'>open</span><span class='ocaml-source'> </span><span class='ocaml-constant-language-capital-identifier'>Apple_perf_stat</span><span class='ocaml-source'>
+<pre><code><span class='ocaml-keyword-other'>open</span><span class='ocaml-source'> </span><span class='ocaml-constant-language-capital-identifier'>Mperf</span><span class='ocaml-source'>
 </span><span class='ocaml-source'>
 </span><span class='ocaml-keyword-other'>let</span><span class='ocaml-source'> </span><span class='ocaml-constant-language-unit'>()</span><span class='ocaml-source'> </span><span class='ocaml-keyword-operator'>=</span><span class='ocaml-source'>
 </span><span class='ocaml-source'>  </span><span class='ocaml-keyword-other'>match</span><span class='ocaml-source'> </span><span class='ocaml-source'>run</span><span class='ocaml-source'>
@@ -238,22 +240,22 @@ Result = Σ (thread_last - thread_first) for all threads
 <p>Note that the NMI watchdog steals one general-purpose counter by default on most distros (<code>cat /proc/sys/kernel/nmi_watchdog</code> — if it returns 1, you've lost a counter).</p>
 <p>So in practice the comparison is:</p>
 <ul>
-<li><strong>perf stat with ~6 events on Skylake</strong>: exact counting, genuinely better than mperf's PET approach.</li>
+<li><strong>perf stat with ~6 events on Skylake</strong>: exact counting from start to finish, better than mperf, which misses up to one period at each end of each thread.</li>
 <li><strong>perf stat with 12+ events</strong>: time-multiplexed scaled estimates. Still different from PET sampling (perf counts every event while the counter is active, then extrapolates for inactive periods), but the result is still an estimate.</li>
-<li><strong>mperf with up to 10 events</strong>: PET sampling-based approximation, but all counters are always physically active: no time-sharing, no scaling. The inaccuracy comes from sampling granularity (missing activity between snapshots), not from extrapolation.</li>
+<li><strong>mperf with up to 10 events</strong>: all counters are always physically active: no time-sharing, no scaling. Counts between a thread's first and last reading are exact. The only loss is at the edges, up to one period at each end of each thread, and none of it comes from extrapolation.</li>
 </ul>
-<p>For the common case of measuring cycles + instructions + a handful of cache/TLB events (say 4-6 total), perf stat on Linux gives you exact counts and mperf gives you a close approximation. For larger event sets in perf, you hit the multiplexing case and might see unexpected results. Both tools are producing estimates through different mechanisms. mperf's hard limit of 10 events means you always know whether your counts are real.</p>
+<p>For the common case of measuring cycles + instructions + a handful of cache/TLB events (say 4-6 total), perf stat on Linux gives you exact counts, and mperf gives you exact counts minus a little at the edges of each thread. For larger event sets in perf, you hit the multiplexing case and might see unexpected results: perf's counts become estimates, while mperf's are still real counts with the same small edge loss. mperf's hard limit of 10 events means you always know whether your counts are real.</p>
 <p>The other caveats: mperf relies on Apple's private <code>kperf</code> and <code>kperfdata</code> frameworks, which could change with any macOS update (though they've been stable across M1 through M4). And very short-lived threads might be missed entirely if they complete within a single sampling period.</p>
 <h2 id="getting-started"><a class="anchor" aria-hidden="true" href="#getting-started"></a>Getting Started</h2>
 <pre><code><span class='bash-source'>git clone https://github.com/tmcgilchrist/mperf
 </span><span class='bash-support-function-builtin'>cd</span><span class='bash-source'> mperf
-</span><span class='bash-source'>make
-</span><span class='bash-source'>sudo ./mperf-stat -- </span><span class='bash-support-function-builtin'>echo</span><span class='bash-source'> hello
+</span><span class='bash-source'>dune build
+</span><span class='bash-source'>sudo ./mperf -- </span><span class='bash-support-function-builtin'>echo</span><span class='bash-source'> hello
 </span></code></pre>
-<p>List all available events for your CPU with <code>./mperf-stat -l</code>.</p>
+<p>List all available events for your CPU with <code>./mperf -l</code>.</p>
 <p>The code is based on <a href="https://gist.github.com/ibireme/173517c208c7dc333ba962c1f0d67d12">ibireme's kpc_demo.c</a>, with event documentation from <a href="https://github.com/jiegec/apple-pmu">jiegec/apple-pmu</a> and the <a href="https://developer.apple.com/documentation/apple-silicon/cpu-optimization-guide">Apple Silicon CPU Optimization Guide</a>.</p>
 <h2 id="whats-next"><a class="anchor" aria-hidden="true" href="#whats-next"></a>What's Next</h2>
-<p>Porting this to x86_64 macOS, the PMC infrastructure should be similar. The more immediate goal is integrating mperf into an automated benchmarking pipeline for the OCaml compiler, tracking instruction counts and IPC across commits the way we've been doing with <a href="https://lambdafoo.com/posts/2025-02-24-ocaml-frame-pointers.html">frame pointers</a> and <a href="https://lambdafoo.com/posts/2025-02-15-ocaml-ebpf-usdt.html">eBPF</a> on Linux.</p>
+<p>Intel Macs are now supported too, using the same frameworks. The more immediate goal is integrating mperf into an automated benchmarking pipeline for the OCaml compiler, tracking instruction counts and IPC across commits the way we've been doing with <a href="https://lambdafoo.com/posts/2025-02-24-ocaml-frame-pointers.html">frame pointers</a> and <a href="https://lambdafoo.com/posts/2025-02-15-ocaml-ebpf-usdt.html">eBPF</a> on Linux.</p>
 <p>This fits into the broader effort of making OCaml programs easier to profile. Frame pointer support gives us <code>perf</code> and eBPF integration on Linux; mperf gives us hardware counter access on macOS without reaching for Instruments. Using frame pointers on macOS gives us accurate backtraces in Instruments when used with <code>xctrace</code>.</p>
 
   <p class="post-tags">Tags: <a title="All pages tagged 'ocaml'." href="/tags/ocaml/index.html" rel="tag">ocaml</a>, <a title="All pages tagged 'profiling'." href="/tags/profiling/index.html" rel="tag">profiling</a>, <a title="All pages tagged 'macos'." href="/tags/macos/index.html" rel="tag">macos</a></p>
